@@ -1,453 +1,469 @@
 #!/usr/bin/env python3
-"""World's Worst Guard Dog: The Snack Heist.
+"""Hourly Solana trading bot (agent-fun/bars-replay/v1), Python stdlib only.
 
-A proud, blissfully clueless guard dog happily helps a smug raccoon
-burglar raid the kitchen counter. Pure standard library: hand-written
-PNG encoder (zlib + struct) and scanline drawing primitives, rendered
-at 2x and downsampled for anti-aliasing. No text anywhere in the image.
+Strategy sketch
+---------------
+The scored window is only 72 hourly bars of seven highly correlated assets,
+so the bot is built around three robust ideas rather than fitted parameters:
+
+1. Regime-scaled gross exposure.  The cross-sectional median 12h momentum and
+   breadth (fraction of symbols with positive 12h momentum) map to a target
+   gross exposure between ~12% (broad decline: mostly cash, which is how a
+   long-only bot beats buy-and-hold in a falling window) and ~97% (broad
+   advance).  A mild drawdown brake trims exposure further if equity falls
+   several percent from its peak.
+2. Cross-sectional momentum selection, volatility scaled.  Symbols are scored
+   on 6h/12h/24h log momentum divided by their own hourly volatility, ranked
+   cross-sectionally, and the top names are held with inverse-volatility
+   tilts.  Per-symbol caps sit below the harness 25% cap; meme coins
+   (FARTCOIN/POPCAT/WIF) are capped much lower than SOL/JITOSOL/WETH because
+   their pools are shallower (price impact) and their volatility is higher.
+3. Cost-aware rebalancing.  Round-trip cost is roughly 30bps of fees/slippage
+   plus pool impact that grows with size, so the bot only trades when a
+   position is outside a wide band around its target, enforces a per-symbol
+   cooldown, and exits on a volatility-scaled trailing stop instead of
+   churning.  Sells never fund buys in the same reply, so buys are capped by
+   cash on hand and any shortfall is picked up on a later bar.
+
+Everything is deterministic: no clock, no environment, no randomness; symbol
+iteration order is fixed by the hello message.
 """
+
+import json
 import math
-import os
-import struct
-import zlib
+import sys
 
-SS = 2                 # supersampling factor
-W = H = 1024
-SW, SH = W * SS, H * SS
-
-# palette
-INK = (58, 40, 34)
-WALL = (250, 231, 195)
-WALL_TILE = (238, 214, 172)
-SKY = (150, 212, 240)
-SKY_D = (110, 190, 230)
-SUN = (255, 205, 66)
-CAB = (46, 128, 128)
-CAB_D = (34, 102, 104)
-CAB_L = (74, 158, 152)
-WOOD = (196, 132, 74)
-WOOD_D = (160, 102, 52)
-WOOD_L = (222, 166, 102)
-FLOOR = (232, 196, 152)
-FLOOR_D = (205, 164, 116)
-DOG = (240, 178, 84)
-DOG_L = (252, 214, 140)
-DOG_D = (196, 122, 52)
-EAR = (146, 84, 44)
-CREAM = (255, 240, 214)
-PINK = (248, 130, 150)
-PINK_D = (226, 92, 118)
-BLUSH = (250, 168, 150)
-RED = (214, 64, 64)
-GREY = (128, 134, 146)
-GREY_D = (84, 90, 104)
-GREY_L = (196, 200, 210)
-MASK = (44, 46, 58)
-COOKIE = (216, 154, 84)
-COOKIE_D = (170, 110, 52)
-CHIP = (96, 54, 30)
-CHEESE = (252, 196, 64)
-CHEESE_D = (226, 160, 40)
-BAG = (70, 160, 200)
-BAG_D = (48, 124, 164)
-SACK = (168, 120, 76)
-SACK_D = (134, 92, 54)
-GLASS = (196, 232, 240)
-WHITE = (255, 255, 255)
-SHADOW = (214, 182, 138)
-SHADOW_C = (30, 92, 94)
-GREEN = (96, 176, 96)
-HEART = (240, 96, 116)
+# --------------------------------------------------------------------------
+# Tunables (chosen a priori, not fitted to the dev window)
+# --------------------------------------------------------------------------
+MAJORS = ("SOL", "JITOSOL", "WETH")
+MEMES = ("FARTCOIN", "POPCAT", "WIF")
+CAP = {"SOL": 0.235, "JITOSOL": 0.235, "WETH": 0.235, "RAY": 0.18,
+       "FARTCOIN": 0.14, "POPCAT": 0.14, "WIF": 0.14}
+DEFAULT_CAP = 0.15
+# Opening basket before any history exists: diversified, liquidity-weighted,
+# ~88% invested so a strong first day is not missed (buy-and-hold is 100%
+# from bar one), with the drift scale in targets() cutting it quickly if
+# the tape slides.
+OPENING = {"SOL": 0.22, "WETH": 0.20, "JITOSOL": 0.18, "RAY": 0.10,
+           "FARTCOIN": 0.06, "POPCAT": 0.06, "WIF": 0.06}
+MAX_SLIPPAGE_BPS = 600          # bound vs latest close; wide enough that
+                                # risk exits still fill in a crash hour
+MIN_TRADE_USD = 100.0           # below this, impact/fees dominate any signal
+BAND_ABS = 0.055                # rebalance band, fraction of equity
+BAND_REL = 0.50                 # ... or this fraction of the target weight
+COOLDOWN_BARS = 10              # min bars between trades in one symbol
+REBALANCE_EVERY = 6             # scheduled rebalances; risk exits any bar
+TOP_K = 5                       # names held in a normal regime
 
 
-class Canvas:
-    def __init__(self):
-        self.buf = bytearray(SW * SH * 3)
+def _clamp(x, lo, hi):
+    return lo if x < lo else hi if x > hi else x
 
-    def _span(self, y, x0, x1, color):
-        if y < 0 or y >= SH:
-            return
-        x0 = max(0, x0)
-        x1 = min(SW - 1, x1)
-        if x1 < x0:
-            return
-        i = (y * SW + x0) * 3
-        n = x1 - x0 + 1
-        self.buf[i:i + n * 3] = bytes(color) * n
 
-    def rect(self, x, y, w, h, color):
-        x0, y0 = int(x * SS), int(y * SS)
-        x1, y1 = int((x + w) * SS) - 1, int((y + h) * SS) - 1
-        for yy in range(y0, y1 + 1):
-            self._span(yy, x0, x1, color)
+def _median(xs):
+    s = sorted(xs)
+    n = len(s)
+    if n == 0:
+        return 0.0
+    return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
 
-    def rrect(self, x, y, w, h, r, color, outline=None, lw=6):
-        if outline:
-            self.rrect(x - lw, y - lw, w + 2 * lw, h + 2 * lw, r + lw, outline)
-        self.rect(x + r, y, w - 2 * r, h, color)
-        self.rect(x, y + r, w, h - 2 * r, color)
-        for cx, cy in ((x + r, y + r), (x + w - r, y + r),
-                       (x + r, y + h - r), (x + w - r, y + h - r)):
-            self.ellipse(cx, cy, r, r, color)
 
-    def ellipse(self, cx, cy, rx, ry, color, outline=None, lw=6):
-        if outline:
-            self.ellipse(cx, cy, rx + lw, ry + lw, outline)
-        cx, cy, rx, ry = cx * SS, cy * SS, rx * SS, ry * SS
-        y0, y1 = int(cy - ry), int(cy + ry)
-        for yy in range(y0, y1 + 1):
-            t = (yy - cy) / ry
-            if abs(t) > 1:
+def _stdev(xs):
+    n = len(xs)
+    if n < 2:
+        return 0.0
+    m = sum(xs) / n
+    return math.sqrt(sum((x - m) ** 2 for x in xs) / n)
+
+
+class Bot:
+    def __init__(self, hello):
+        self.hello = hello
+        self.symbols = [s["symbol"] for s in hello["symbols"]]
+        self.meta = {s["symbol"]: s for s in hello["symbols"]}
+        self.quote_scale = int(hello["capital"]["quote_scale"])
+        self.warmup = int(hello.get("warmup_bars", 0))
+        self.max_orders = int(hello["caps"]["max_orders_per_bar"])
+        self.min_notional = int(hello["fees"]["min_notional_quote_units"])
+        self.seq = -1
+        self.cash = int(hello["capital"]["quote_units"])
+        self.equity = self.cash
+        self.positions = {}            # symbol -> (qty_int, cost_int)
+        self.closes = {s: [] for s in self.symbols}   # float prices
+        self.peak_equity = float(self.equity)
+        self.peak_price = {}           # symbol -> highest close while held
+        self.last_trade_seq = {s: -100 for s in self.symbols}
+        self.cooldown_until = {s: -1 for s in self.symbols}
+        self.filled = 0
+        self.order_counter = 0
+        self.started = False
+        self.gross_smooth = None       # EMA of target gross, anti-whipsaw
+        self.target_smooth = None      # EMA of per-symbol target weights
+
+    # -- account helpers ----------------------------------------------------
+    def price(self, sym):
+        c = self.closes[sym]
+        return c[-1] if c else None
+
+    def position_usd(self, sym):
+        pos = self.positions.get(sym)
+        p = self.price(sym)
+        if not pos or p is None:
+            return 0.0
+        m = self.meta[sym]
+        qty = pos[0] / (10 ** int(m["qty_scale"]))
+        return qty * p
+
+    def entry_price(self, sym):
+        pos = self.positions.get(sym)
+        if not pos or pos[0] <= 0:
+            return None
+        m = self.meta[sym]
+        qty = pos[0] / (10 ** int(m["qty_scale"]))
+        cost = pos[1] / (10 ** self.quote_scale)
+        return cost / qty if qty > 0 else None
+
+    # -- feature helpers ----------------------------------------------------
+    def momentum(self, sym, bars):
+        c = self.closes[sym]
+        if len(c) < 2:
+            return 0.0
+        k = min(bars, len(c) - 1)
+        if c[-1 - k] <= 0:
+            return 0.0
+        return math.log(c[-1] / c[-1 - k])
+
+    def volatility(self, sym):
+        c = self.closes[sym]
+        rets = [math.log(c[i] / c[i - 1]) for i in range(max(1, len(c) - 24), len(c))
+                if c[i - 1] > 0]
+        v = _stdev(rets)
+        prior = 0.011 if sym in MEMES else 0.007
+        if len(rets) < 6:
+            v = prior
+        return _clamp(v, 0.003, 0.028)
+
+    def ema_gap(self, sym, span=18):
+        c = self.closes[sym]
+        if len(c) < 4:
+            return 0.0
+        alpha = 2.0 / (span + 1.0)
+        ema = c[0]
+        for x in c[1:]:
+            ema += alpha * (x - ema)
+        return math.log(c[-1] / ema) if ema > 0 else 0.0
+
+    # -- target portfolio ---------------------------------------------------
+    def targets(self):
+        """Return {symbol: target weight} for this bar."""
+        hist = min(len(self.closes[s]) for s in self.symbols)
+        if hist < 7:
+            # Not enough history to rank: hold the opening basket, but start
+            # de-risking early if the whole complex is sliding from the open.
+            drift = _median([self.momentum(s, 10 ** 9) for s in self.symbols])
+            scale = _clamp(1.0 + 14.0 * drift, 0.35, 1.0)
+            return {s: OPENING.get(s, 0.05) * scale for s in self.symbols}
+
+        mom12 = {s: self.momentum(s, 12) for s in self.symbols}
+        med = _median(list(mom12.values()))
+        med6 = _median([self.momentum(s, 6) for s in self.symbols])
+        med24 = _median([self.momentum(s, 24) for s in self.symbols])
+        breadth = sum(1 for v in mom12.values() if v > 0) / len(self.symbols)
+        med_vol = _median([self.volatility(s) for s in self.symbols])
+
+        # 12h momentum sets the regime, 6h momentum makes it react within
+        # the 72-bar window instead of a day late.
+        gross = 0.58 + 15.0 * med + 6.0 * med6 + 7.0 * med24 \
+            + 0.30 * (breadth - 0.5)
+        if med_vol > 0.012:
+            gross *= 0.85
+        if med_vol > 0.018:
+            gross *= 0.80
+        # Drawdown brake: protect the 25% guardrail without panic-selling.
+        dd = 1.0 - (self.equity / self.peak_equity if self.peak_equity > 0 else 1.0)
+        if dd > 0.035:
+            gross *= 0.78
+        if dd > 0.06:
+            gross *= 0.68
+        if dd > 0.10:
+            gross *= 0.55
+        gross = _clamp(gross, 0.10, 0.98)
+        # Smooth the regime signal so one noisy bar cannot flip the whole
+        # book; risk exits below still react bar by bar.
+        if self.gross_smooth is None:
+            self.gross_smooth = gross
+        else:
+            # Asymmetric: de-risk fast, re-risk slowly.  Chasing the first
+            # bounce after a slide is how hourly momentum bots whipsaw.
+            if gross < self.gross_smooth:
+                alpha = 0.55
+            elif gross > 0.80 and breadth >= 0.7:
+                alpha = 0.32      # confirmed broad advance: get invested
+            else:
+                alpha = 0.16
+            self.gross_smooth += alpha * (gross - self.gross_smooth)
+        gross = self.gross_smooth
+
+        # Cross-sectional, volatility-adjusted momentum score.
+        raw = {}
+        for s in self.symbols:
+            v = self.volatility(s)
+            raw[s] = (0.50 * self.momentum(s, 12)
+                      + 0.20 * self.momentum(s, 6)
+                      + 0.30 * self.momentum(s, 24)) / v \
+                     + 0.4 * self.ema_gap(s) / v
+        mean = sum(raw.values()) / len(raw)
+        sd = _stdev(list(raw.values())) or 1.0
+        score = {s: (raw[s] - mean) / sd for s in self.symbols}
+        # Incumbency bonus: an existing position must be clearly beaten
+        # before the bot pays two spreads to rotate out of it.
+        equity_usd = max(self.equity / (10 ** self.quote_scale), 1.0)
+        for s in self.symbols:
+            if self.position_usd(s) / equity_usd > 0.03:
+                score[s] += 0.35
+        ranked = sorted(self.symbols, key=lambda s: (-score[s], s))
+
+        weak = gross <= 0.30
+        # Concentrate on the leaders in a confirmed advance; diversify in
+        # a normal tape.
+        want = 3 if weak else (4 if gross > 0.80 else TOP_K)
+        picks = []
+        for s in ranked:
+            if len(picks) >= want:
+                break
+            if not self.closes[s]:
+                continue                      # no bar yet: a buy would reject
+            if weak and s in MEMES:
+                continue                      # no meme probes in a down regime
+            if mom12[s] < -0.012 and s not in MAJORS:
+                continue                      # falling knife, skip
+            if self.seq < self.cooldown_until[s]:
                 continue
-            dx = rx * math.sqrt(1 - t * t)
-            self._span(yy, int(cx - dx), int(cx + dx), color)
+            picks.append(s)
+        if not picks:                          # keep a small probe position
+            picks = [min(MAJORS, key=lambda s: (-mom12[s], s))] \
+                if any(s in self.symbols for s in MAJORS) else [ranked[0]]
+        # Caps relax a little in a confirmed advance (still under the
+        # harness 25%): concentration in the leaders is the only way a
+        # long-only, unlevered bot beats equal-weight buy-and-hold upward.
+        caps = dict(CAP)
+        if gross > 0.80:
+            for s in MEMES:
+                caps[s] = 0.17
+            caps["RAY"] = 0.20
+        # If the picks' caps cannot absorb the target gross (e.g. several
+        # low-capped memes rank top in a strong tape), widen the basket
+        # rather than silently holding the difference in cash.
+        for s in ranked:
+            if sum(caps.get(x, DEFAULT_CAP) for x in picks) >= gross:
+                break
+            if s not in picks and self.seq >= self.cooldown_until[s]:
+                picks.append(s)
 
-    def circle(self, cx, cy, r, color, outline=None, lw=6):
-        self.ellipse(cx, cy, r, r, color, outline, lw)
+        # Volatility tilt flips with the regime: inverse-volatility
+        # (defensive) when gross is low, pro-beta when a broad advance is
+        # confirmed -- otherwise the bot structurally lags an equal-weight
+        # buy-and-hold, which is loaded with high-beta memes, in every
+        # rising window and can never clear the beat-the-baseline bar.
+        beta_exp = -0.5 + 1.0 * _clamp((gross - 0.30) / 0.60, 0.0, 1.0)
+        weights = {}
+        for s in picks:
+            w = math.exp((1.1 if gross > 0.80 else 0.7)
+                         * _clamp(score[s], -1.5, 1.5)) \
+                * (self.volatility(s) / 0.008) ** beta_exp
+            weights[s] = w
+        total = sum(weights.values())
+        out = {s: gross * weights[s] / total for s in picks}
+        # Water-fill against per-symbol caps.
+        for _ in range(len(picks) + 1):
+            excess = 0.0
+            room = {}
+            for s in picks:
+                cap = caps.get(s, DEFAULT_CAP)
+                if out[s] > cap:
+                    excess += out[s] - cap
+                    out[s] = cap
+                else:
+                    room[s] = cap - out[s]
+            room_total = sum(room.values())
+            if excess <= 1e-12 or room_total <= 1e-12:
+                break
+            for s in room:
+                out[s] += excess * room[s] / room_total
+        # Smooth per-symbol targets (fast down, slow up) so a one-bar ranking
+        # flip does not become a round trip.
+        if self.target_smooth is None:
+            self.target_smooth = {s: out.get(s, 0.0) for s in self.symbols}
+        else:
+            for s in self.symbols:
+                want = out.get(s, 0.0)
+                alpha = 0.60 if want < self.target_smooth[s] else 0.30
+                self.target_smooth[s] += alpha * (want - self.target_smooth[s])
+        return {s: w for s, w in self.target_smooth.items() if w > 0.005}
 
-    def poly(self, pts, color, outline=None, lw=6):
-        sp = [(x * SS, y * SS) for x, y in pts]
-        ys = [p[1] for p in sp]
-        y0, y1 = int(min(ys)), int(max(ys))
-        n = len(sp)
-        for yy in range(y0, y1 + 1):
-            xs = []
-            for i in range(n):
-                x1, y1e = sp[i]
-                x2, y2e = sp[(i + 1) % n]
-                if y1e == y2e:
-                    continue
-                if (y1e <= yy < y2e) or (y2e <= yy < y1e):
-                    xs.append(x1 + (yy - y1e) * (x2 - x1) / (y2e - y1e))
-            xs.sort()
-            for i in range(0, len(xs) - 1, 2):
-                self._span(yy, int(xs[i]), int(xs[i + 1]), color)
-        if outline:
-            for i in range(n):
-                x1, y1e = pts[i]
-                x2, y2e = pts[(i + 1) % n]
-                self.line(x1, y1e, x2, y2e, lw, outline)
+    # -- order generation ---------------------------------------------------
+    def decide(self):
+        if self.seq < self.warmup:
+            return []
+        equity_usd = self.equity / (10 ** self.quote_scale)
+        if equity_usd <= 0:
+            return []
+        target = self.targets()
+        orders = []
+        cash_usd = self.cash / (10 ** self.quote_scale)
 
-    def rellipse(self, cx, cy, rx, ry, ang_deg, color, outline=None, lw=6):
-        a = math.radians(ang_deg)
-        ca, sa = math.cos(a), math.sin(a)
-        pts = []
-        for i in range(40):
-            t = 2 * math.pi * i / 40
-            ex, ey = rx * math.cos(t), ry * math.sin(t)
-            pts.append((cx + ex * ca - ey * sa, cy + ex * sa + ey * ca))
-        if outline:
-            big = []
-            for i in range(40):
-                t = 2 * math.pi * i / 40
-                ex, ey = (rx + lw) * math.cos(t), (ry + lw) * math.sin(t)
-                big.append((cx + ex * ca - ey * sa, cy + ex * sa + ey * ca))
-            self.poly(big, outline)
-        self.poly(pts, color)
+        # 1) Risk exits first: trailing / hard stops override the target.
+        forced_sell = {}
+        for s in self.symbols:
+            held = self.position_usd(s)
+            if held < MIN_TRADE_USD:
+                continue
+            p = self.price(s)
+            peak = self.peak_price.get(s, p)
+            trail = max(0.05, 5.5 * self.volatility(s))
+            entry = self.entry_price(s)
+            if p < peak * (1.0 - trail) and self.momentum(s, 12) < 0:
+                forced_sell[s] = 1.0
+            elif entry and p < entry * 0.93:
+                forced_sell[s] = 1.0
 
-    def line(self, x1, y1, x2, y2, w, color):
-        dx, dy = x2 - x1, y2 - y1
-        length = math.hypot(dx, dy) or 1
-        nx, ny = -dy / length * w / 2, dx / length * w / 2
-        self.poly([(x1 + nx, y1 + ny), (x2 + nx, y2 + ny),
-                   (x2 - nx, y2 - ny), (x1 - nx, y1 - ny)], color)
-        self.circle(x1, y1, w / 2, color)
-        self.circle(x2, y2, w / 2, color)
+        sells = []   # (symbol, fraction of position)
+        buys = []    # (symbol, usd)
+        # Scheduled rebalances every few bars (plus the opening buys and any
+        # bar where cash is waiting to be deployed after sells settled);
+        # forced risk exits above are exempt.
+        target_cash = 1.0 - sum(target.values())
+        scheduled = (self.seq % REBALANCE_EVERY == 0 or not self.started
+                     or cash_usd > (target_cash + 0.22) * equity_usd)
+        for s in self.symbols:
+            held_w = self.position_usd(s) / equity_usd
+            tgt_w = target.get(s, 0.0)
+            if s in forced_sell:
+                sells.append((s, 1.0))
+                self.cooldown_until[s] = self.seq + 6
+                continue
+            diff = tgt_w - held_w
+            band = max(BAND_ABS, BAND_REL * max(tgt_w, held_w))
+            if abs(diff) <= band:
+                continue
+            if not scheduled and abs(diff) <= 2.0 * band:
+                continue          # wait for the scheduled rebalance
+            if self.seq - self.last_trade_seq[s] < COOLDOWN_BARS and self.started \
+                    and diff > -0.08:
+                # Cooldown stops churn, but never blocks a large de-risking
+                # sell (e.g. cutting the opening basket into a slide).
+                continue
+            if diff < 0:
+                frac = _clamp(-diff / held_w, 0.0, 1.0) if held_w > 0 else 0.0
+                if sum(target.values()) > 0.25:
+                    # Partial exits in a normal regime: rankings are noisy
+                    # hour to hour, so leave a stub rather than round-tripping
+                    # the whole position on one rebalance.
+                    frac = min(frac, 0.65)
+                if frac * held_w * equity_usd >= MIN_TRADE_USD:
+                    sells.append((s, frac))
+            else:
+                usd = diff * equity_usd
+                # Stay safely under the harness weight cap after a price jump.
+                room = (0.235 - held_w) * equity_usd
+                usd = min(usd, max(room, 0.0))
+                if usd >= MIN_TRADE_USD:
+                    buys.append((s, usd))
 
-    def arc(self, cx, cy, r, a0, a1, w, color, ry=None):
-        ry = r if ry is None else ry
-        steps = max(8, int(abs(a1 - a0) / 6))
-        prev = None
-        for i in range(steps + 1):
-            a = math.radians(a0 + (a1 - a0) * i / steps)
-            p = (cx + r * math.cos(a), cy + ry * math.sin(a))
-            if prev:
-                self.line(prev[0], prev[1], p[0], p[1], w, color)
-            prev = p
+        # Guarantee the >=8-trade guardrail even in a flat window: if fills
+        # are scarce by bar ~24, rotate a small slice from the weakest held
+        # name into the strongest target name (cost is a few cents).
+        if self.seq >= 24 and self.filled + len(sells) + len(buys) < 10 \
+                and not sells and not buys:
+            held = [s for s in self.symbols if self.position_usd(s) > 300]
+            if held and target:
+                weakest = min(held, key=lambda s: (self.momentum(s, 12), s))
+                strongest = max(target, key=lambda s: (target[s], s))
+                if weakest != strongest:
+                    sells.append((weakest, 120.0 / self.position_usd(weakest)))
+                    self.filled += 0  # the matching buy happens on a later bar
 
-    def heart(self, cx, cy, s, color):
-        self.circle(cx - s * 0.45, cy - s * 0.25, s * 0.55, color)
-        self.circle(cx + s * 0.45, cy - s * 0.25, s * 0.55, color)
-        self.poly([(cx - s * 0.95, cy), (cx + s * 0.95, cy),
-                   (cx, cy + s * 1.15)], color)
+        for s, frac in sells[: self.max_orders]:
+            pos = self.positions.get(s)
+            if not pos:
+                continue
+            qty = int(pos[0] * _clamp(frac, 0.0, 1.0))
+            if qty <= 0:
+                continue
+            if frac >= 0.999:
+                qty = pos[0]
+            orders.append({"side": "sell", "symbol": s, "qty": str(qty),
+                           "max_slippage_bps": MAX_SLIPPAGE_BPS})
+            self.last_trade_seq[s] = self.seq
+        # Buys are funded only by cash already on hand (sells settle later).
+        budget = cash_usd * 0.995
+        for s, usd in sorted(buys, key=lambda kv: -kv[1]):
+            if len(orders) >= self.max_orders or budget < MIN_TRADE_USD:
+                break
+            spend = min(usd, budget)
+            if spend < MIN_TRADE_USD:
+                continue
+            units = int(spend * (10 ** self.quote_scale))
+            if units < self.min_notional:
+                continue
+            orders.append({"side": "buy", "symbol": s,
+                           "notional_quote_units": str(units),
+                           "max_slippage_bps": MAX_SLIPPAGE_BPS})
+            self.last_trade_seq[s] = self.seq
+            budget -= spend
+        if orders:
+            self.started = True
+        for o in orders:
+            self.order_counter += 1
+            o["client_id"] = "o%d" % self.order_counter
+        return orders
 
-    def sparkle(self, cx, cy, s, color):
-        self.poly([(cx, cy - s), (cx + s * 0.28, cy - s * 0.28),
-                   (cx + s, cy), (cx + s * 0.28, cy + s * 0.28),
-                   (cx, cy + s), (cx - s * 0.28, cy + s * 0.28),
-                   (cx - s, cy), (cx - s * 0.28, cy - s * 0.28)], color)
-
-    def cookie(self, cx, cy, r):
-        self.circle(cx, cy, r, COOKIE, INK, 5)
-        for dx, dy, cr in ((-0.4, -0.3, 0.16), (0.35, -0.45, 0.13),
-                           (0.05, 0.1, 0.17), (-0.45, 0.4, 0.12),
-                           (0.5, 0.35, 0.15), (-0.05, -0.65, 0.1)):
-            self.circle(cx + dx * r, cy + dy * r, cr * r, CHIP)
-
-    def downsample(self):
-        out = bytearray(W * H * 3)
-        buf = self.buf
-        row = SW * 3
-        for y in range(H):
-            r0 = (2 * y) * row
-            r1 = r0 + row
-            o = y * W * 3
-            for x in range(W):
-                i = r0 + x * 6
-                j = r1 + x * 6
-                out[o] = (buf[i] + buf[i + 3] + buf[j] + buf[j + 3]) >> 2
-                out[o + 1] = (buf[i + 1] + buf[i + 4] + buf[j + 1] + buf[j + 4]) >> 2
-                out[o + 2] = (buf[i + 2] + buf[i + 5] + buf[j + 2] + buf[j + 5]) >> 2
-                o += 3
-        return bytes(out)
-
-
-def draw(c):
-    # ---------- kitchen background ----------
-    c.rect(0, 0, 1024, 1024, WALL)
-    # wall tiles
-    for x in range(0, 1024, 128):
-        c.rect(x, 0, 4, 640, WALL_TILE)
-    for y in range(0, 640, 128):
-        c.rect(0, y, 1024, 4, WALL_TILE)
-
-    # window, top left, sunny morning
-    c.rrect(56, 56, 300, 320, 18, SKY, INK, 7)
-    c.circle(140, 140, 44, SUN, INK, 5)
-    for a in range(0, 360, 45):
-        rad = math.radians(a)
-        c.line(140 + 58 * math.cos(rad), 140 + 58 * math.sin(rad),
-               140 + 78 * math.cos(rad), 140 + 78 * math.sin(rad), 9, SUN)
-    c.ellipse(268, 150, 62, 30, WHITE)
-    c.ellipse(232, 132, 42, 28, WHITE)
-    # hedge outside, clipped to the window by construction
-    c.poly([(62, 376), (62, 330), (110, 306), (180, 322), (240, 300),
-            (310, 320), (350, 336), (350, 376)], GREEN)
-    c.rect(196, 56, 14, 320, WHITE)              # frame cross
-    c.rect(56, 206, 300, 14, WHITE)
-    c.rrect(56, 56, 300, 320, 18, (0, 0, 0)) if False else None
-    c.line(56, 56, 356, 56, 12, INK)
-    c.line(56, 376, 356, 376, 12, INK)
-    c.line(56, 56, 56, 376, 12, INK)
-    c.line(356, 56, 356, 376, 12, INK)
-    # plant on the sill
-    c.poly([(286, 376), (342, 376), (332, 420), (296, 420)], RED, INK, 5)
-    for dx, dy in ((-18, -34), (0, -48), (18, -34), (-8, -22), (10, -24)):
-        c.rellipse(314 + dx, 376 + dy, 13, 24, dx * 1.4, GREEN, INK, 4)
-
-    # hanging cabinets, top right
-    c.rrect(548, 48, 428, 252, 14, CAB, INK, 7)
-    c.rect(756, 48, 8, 252, CAB_D)
-    c.rrect(576, 76, 152, 196, 10, CAB_L, CAB_D, 5)
-    c.rrect(792, 76, 156, 196, 10, CAB_L, CAB_D, 5)
-    c.circle(716, 178, 11, SUN, INK, 4)
-    c.circle(806, 178, 11, SUN, INK, 4)
-    # little jars silhouettes on cabinet top edge shadow line
-    c.rect(548, 300, 428, 14, SHADOW)
-
-    # counter: wooden top, teal front
-    c.rect(0, 612, 1024, 412, CAB)
-    c.rect(0, 612, 1024, 412, CAB)  # base
-    for x in (40, 380, 700):
-        c.rrect(x, 712, 284, 250, 12, CAB_L, CAB_D, 6)
-    for x in (182, 522, 842):
-        c.rrect(x - 44, 736, 88, 16, 8, SUN, INK, 4)
-    c.rect(0, 584, 1024, 44, WOOD, )
-    c.rect(0, 584, 1024, 12, WOOD_L)
-    c.line(0, 584, 1024, 584, 7, INK)
-    c.line(0, 628, 1024, 628, 7, INK)
-    for x in range(60, 1024, 170):               # wood grain
-        c.line(x, 606, x + 90, 606, 5, WOOD_D)
-
-    # wall shelf with storage jars, centre (clear of both characters)
-    c.rrect(392, 196, 150, 16, 6, WOOD, INK, 5)
-    c.rrect(402, 122, 40, 76, 9, GLASS, INK, 5)
-    c.rrect(398, 106, 48, 20, 7, RED, INK, 4)
-    c.cookie(422, 164, 15)
-    c.rrect(452, 134, 36, 64, 9, (250, 214, 150), INK, 5)
-    c.rrect(448, 118, 44, 20, 7, CAB, INK, 4)
-    c.circle(470, 168, 12, (250, 150, 60))
-    c.rrect(498, 126, 38, 72, 9, GLASS, INK, 5)
-    c.rrect(494, 110, 46, 20, 7, SUN, INK, 4)
-    c.circle(517, 158, 13, RED)
-    c.circle(517, 182, 11, (250, 150, 60))
-
-    # ---------- raccoon thief on the counter (right) ----------
-    c.ellipse(792, 596, 150, 20, SHADOW)         # shadow on counter
-    # loot sack slung behind it, snacks poking out of the top
-    c.ellipse(898, 478, 68, 88, SACK, INK, 7)
-    c.poly([(856, 418), (940, 418), (914, 362), (880, 362)], SACK_D, INK, 6)
-    c.cookie(884, 356, 28)
-    c.poly([(916, 372), (962, 342), (966, 396)], CHEESE, INK, 5)
-    c.circle(940, 368, 8, CHEESE_D)
-    c.line(862, 430, 936, 430, 12, SACK_D)
-    c.arc(898, 500, 40, 20, 160, 7, SACK_D, ry=30)
-    # big banded tail: ink silhouette first, then unoutlined colour bands
-    tail_curve = [(924, 584, 36), (946, 550, 35), (962, 514, 35),
-                  (970, 476, 34), (972, 438, 33), (966, 400, 32),
-                  (952, 364, 31), (930, 334, 29), (900, 314, 27)]
-    for tx, ty, tr in tail_curve:
-        c.circle(tx, ty, tr + 6, INK)
-    for i, (tx, ty, tr) in enumerate(tail_curve):
-        col = GREY if i % 2 == 0 else GREY_D
-        c.circle(tx, ty, tr, col)
-    # body & belly
-    c.ellipse(788, 492, 96, 104, GREY, INK, 7)
-    c.ellipse(772, 516, 58, 72, GREY_L)
-    # feet on the counter
-    c.ellipse(716, 588, 42, 18, GREY_D, INK, 5)
-    c.ellipse(838, 588, 42, 18, GREY_D, INK, 5)
-    # head
-    c.poly([(700, 330), (716, 262), (764, 312)], GREY, INK, 6)   # ears
-    c.poly([(852, 330), (838, 262), (792, 312)], GREY, INK, 6)
-    c.poly([(716, 318), (724, 284), (748, 310)], PINK)
-    c.poly([(838, 318), (830, 284), (806, 310)], PINK)
-    c.ellipse(776, 366, 94, 84, GREY, INK, 7)
-    c.ellipse(776, 402, 58, 46, GREY_L)                          # muzzle
-    # burglar mask across the eyes
-    c.rellipse(776, 352, 96, 34, -4, MASK)
-    c.line(688, 340, 650, 322, 10, MASK)                          # mask ties
-    c.line(864, 340, 902, 318, 10, MASK)
-    # smug half-lidded eyes inside the mask
-    for ex in (736, 816):
-        c.ellipse(ex, 354, 17, 13, WHITE)
-        c.circle(ex + 5, 356, 7, INK)
-        c.rect(ex - 18, 338, 36, 10, MASK)
-    # nose + self-satisfied grin
-    c.ellipse(776, 392, 16, 11, INK)
-    c.arc(776, 396, 34, 15, 150, 8, INK, ry=26)
-    c.poly([(792, 424), (806, 424), (799, 442)], WHITE, INK, 3)  # fang
-    c.ellipse(700, 408, 20, 12, BLUSH)
-    c.ellipse(852, 408, 20, 12, BLUSH)
-    # arms hugging a giant cookie
-    c.line(716, 470, 668, 516, 44, INK)
-    c.line(716, 470, 668, 516, 32, GREY)
-    c.cookie(648, 540, 58)
-    c.ellipse(676, 512, 26, 20, GREY_D, INK, 5)                  # paw on cookie
-    c.line(842, 462, 884, 420, 44, INK)                          # other arm to sack
-    c.line(842, 462, 884, 420, 32, GREY)
-    c.ellipse(888, 416, 24, 19, GREY_D, INK, 5)
-
-    # cookies spilling across the counter toward the raccoon
-    c.cookie(556, 566, 30)
-    c.cookie(610, 580, 24)
-
-    # ---------- the world's worst guard dog (front, big) ----------
-    c.ellipse(330, 986, 250, 30, SHADOW_C)
-    # wagging tail: curved, with one soft motion arc by the tip
-    c.arc(88, 692, 56, 148, 252, 9, DOG_D)
-    for (x1, y1, x2, y2, w) in ((172, 836, 112, 762, 56),
-                                (112, 762, 76, 686, 48)):
-        c.line(x1, y1, x2, y2, w + 14, INK)
-    for (x1, y1, x2, y2, w) in ((172, 836, 112, 762, 56),
-                                (112, 762, 76, 686, 48)):
-        c.line(x1, y1, x2, y2, w, DOG)
-    c.circle(72, 676, 29, CREAM, INK, 6)
-    # hind legs & feet
-    c.ellipse(196, 892, 66, 96, DOG, INK, 7)
-    c.ellipse(452, 892, 66, 96, DOG, INK, 7)
-    c.ellipse(182, 972, 62, 26, DOG_L, INK, 6)
-    c.ellipse(466, 972, 62, 26, DOG_L, INK, 6)
-    for fx in (158, 188, 442, 472):
-        c.line(fx, 956, fx, 980, 6, DOG_D)
-    # chubby proud body, chest puffed out
-    c.ellipse(326, 756, 168, 196, DOG, INK, 8)
-    c.ellipse(326, 790, 104, 142, CREAM)
-    c.ellipse(216, 700, 44, 60, DOG_D)           # spot
-    # left front leg giving an enthusiastic thumbs-up-ish wave
-    c.line(196, 700, 104, 612, 76, INK)
-    c.line(196, 700, 104, 612, 58, DOG)
-    c.ellipse(98, 600, 40, 46, DOG_L, INK, 6)
-    for dx in (-22, 0, 22):
-        c.line(98 + dx, 566, 98 + dx, 590, 7, DOG_D)
-    # right front leg stretched up, proudly presenting a cookie
-    c.line(446, 692, 566, 566, 80, INK)
-    c.line(446, 692, 566, 566, 62, DOG)
-    c.cookie(596, 528, 46)
-    c.ellipse(566, 560, 38, 32, DOG_L, INK, 6)
-    for dx in (-18, 4, 24):
-        c.line(566 + dx, 536, 566 + dx, 556, 6, DOG_D)
-    # collar with a plain round tag
-    c.arc(326, 560, 118, 18, 162, 34, INK, ry=86)
-    c.arc(326, 560, 118, 18, 162, 22, RED, ry=86)
-    c.circle(326, 656, 24, SUN, INK, 5)
-    c.circle(326, 656, 10, WOOD_L)
-    # floppy ears
-    c.rellipse(188, 452, 52, 118, 18, EAR, INK, 7)
-    c.rellipse(464, 452, 52, 118, -18, EAR, INK, 7)
-    c.rellipse(196, 470, 28, 84, 18, DOG_D)
-    c.rellipse(456, 470, 28, 84, -18, DOG_D)
-    # big happy head
-    c.ellipse(326, 440, 158, 146, DOG, INK, 8)
-    c.ellipse(326, 330, 96, 52, DOG_L)           # forehead sheen
-    c.ellipse(420, 386, 40, 52, DOG_D)           # patch over one eye
-    # blissfully closed crescent eyes + raised brows
-    c.arc(258, 440, 34, 195, 345, 13, INK, ry=26)
-    c.arc(396, 440, 34, 195, 345, 13, INK, ry=26)
-    c.arc(258, 396, 36, 205, 335, 10, EAR, ry=22)
-    c.arc(396, 396, 36, 205, 335, 10, EAR, ry=22)
-    # muzzle, nose, huge grin, tongue lolling out
-    c.ellipse(326, 518, 92, 66, CREAM, INK, 6)
-    c.ellipse(326, 482, 38, 27, INK)
-    c.ellipse(312, 472, 13, 8, WHITE)
-    c.line(326, 508, 326, 528, 8, INK)
-    c.arc(282, 520, 46, 10, 140, 10, INK, ry=38)
-    c.arc(372, 520, 46, 40, 170, 10, INK, ry=38)
-    c.rellipse(368, 580, 34, 52, -14, PINK, INK, 6)
-    c.line(374, 542, 384, 606, 7, PINK_D)
-    c.ellipse(214, 512, 30, 18, BLUSH)
-    c.ellipse(440, 512, 30, 18, BLUSH)
-    for dx, dy in ((-52, 506), (-38, 522), (52, 506), (38, 522)):
-        c.circle(326 + dx, dy, 4, DOG_D)
-
-    # joy sparkles & hearts: he adores his new best friend
-    c.heart(540, 392, 26, HEART)
-    c.heart(596, 322, 19, HEART)
-    c.heart(492, 300, 16, HEART)
-    c.sparkle(150, 500, 26, SUN)
-    c.sparkle(668, 250, 22, SUN)
-    c.sparkle(512, 258, 17, SUN)
-
-    # escaped loot on the floor: cookies, cheese, and a dropped chip bag
-    c.cookie(632, 952, 26)
-    c.cookie(700, 978, 20)
-    c.poly([(738, 984), (818, 984), (818, 936)], CHEESE, INK, 5)
-    c.circle(792, 968, 8, CHEESE_D)
-    c.circle(806, 950, 6, CHEESE_D)
-    c.poly([(862, 988), (874, 856), (896, 874), (918, 852), (940, 874),
-            (958, 858), (966, 988)], BAG, INK, 6)
-    c.ellipse(914, 926, 30, 26, WHITE)
-    c.cookie(914, 926, 16)
-    c.line(870, 972, 960, 972, 7, BAG_D)
-    c.line(876, 884, 954, 884, 7, BAG_D)
-
-
-def write_png(path, pixels):
-    def chunk(tag, data):
-        return (struct.pack(">I", len(data)) + tag + data
-                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
-
-    raw = bytearray()
-    stride = W * 3
-    for y in range(H):
-        raw.append(0)
-        raw += pixels[y * stride:(y + 1) * stride]
-    png = (b"\x89PNG\r\n\x1a\n"
-           + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
-           + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
-           + chunk(b"IEND", b""))
-    with open(path, "wb") as f:
-        f.write(png)
-    return len(png)
+    # -- protocol -----------------------------------------------------------
+    def on_batch(self, batch):
+        self.seq = int(batch["seq"])
+        for bar in batch["bars"]:
+            sym = bar["symbol"]
+            if sym not in self.closes:
+                continue
+            scale = 10 ** int(self.meta[sym]["price_scale"])
+            self.closes[sym].append(int(bar["c"]) / scale)
+        for fill in batch.get("fills", []):
+            if fill.get("status") == "filled":
+                self.filled += 1
+        acct = batch["account"]
+        self.cash = int(acct["cash_quote_units"])
+        self.equity = int(acct["equity_quote_units"])
+        self.positions = {p["symbol"]: (int(p["qty"]), int(p["cost_quote_units"]))
+                          for p in acct["positions"]}
+        self.peak_equity = max(self.peak_equity, float(self.equity))
+        for s in self.symbols:
+            if s in self.positions and self.closes[s]:
+                p = self.closes[s][-1]
+                self.peak_price[s] = max(self.peak_price.get(s, p), p)
+            elif s not in self.positions:
+                self.peak_price.pop(s, None)
+        return self.decide()
 
 
 def main():
-    canvas = Canvas()
-    draw(canvas)
-    pixels = canvas.downsample()
-    os.makedirs("/output", exist_ok=True)
-    size = write_png("/output/entry.png", pixels)
-    print(f"wrote /output/entry.png {W}x{H} {size} bytes")
+    bot = None
+    out = sys.stdout
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        kind = msg.get("type")
+        if kind == "hello":
+            bot = Bot(msg)
+        elif kind == "batch":
+            orders = bot.on_batch(msg)
+            reply = {"type": "reply", "seq": int(msg["seq"]), "orders": orders}
+            out.write(json.dumps(reply, separators=(",", ":")) + "\n")
+            out.flush()
+        elif kind == "done":
+            return
 
 
 if __name__ == "__main__":
