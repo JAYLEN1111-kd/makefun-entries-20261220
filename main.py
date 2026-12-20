@@ -1,9 +1,9 @@
-# alarmtext20 fifth snooze floor
+# birthday20 celebrated in advance
 import os
 TEXT = (
-    "Fifth snooze? Bold. The floor is cold, your 9 a.m. is "
-    "starting without you, and yesterday-you "
-    "swore we were 'morning people' now."
+    "I didn't forget your birthday; I remembered it so hard last month "
+    "that my brain filed it under 'already celebrated' "
+    "and pre-hugged you in my head."
 )
 os.makedirs("/output", exist_ok=True)
 open("/output/entry.txt", "w").write(TEXT)
