@@ -1,9 +1,9 @@
-# dogtext20 sandwich promotion notice
+# alarmtext20 fifth snooze floor
 import os
 TEXT = (
-    "hi. u left. the mailman came. i handled it. "
-    "also i found ur sandwich from tuesday and "
-    "it has been promoted to my sandwich. no take-backs."
+    "Fifth snooze? Bold. The floor is cold, your 9 a.m. is "
+    "starting without you, and yesterday-you "
+    "swore we were 'morning people' now."
 )
 os.makedirs("/output", exist_ok=True)
 open("/output/entry.txt", "w").write(TEXT)
