@@ -1,9 +1,9 @@
-# packet20 chili crisp jammy egg
+# alarmreview20 snooze fuse
 import os
 TEXT = (
-    "Sizzle chili crisp and garlic in butter until crackling, toss with "
-    "the noodles and starchy water till glossy, then crown with a jammy "
-    "egg, scallions, and lime."
+    "One star: the snooze button is a trap with a "
+    "nine-minute fuse, and it knows my "
+    "best dreams by name."
 )
 os.makedirs("/output", exist_ok=True)
 open("/output/entry.txt", "w").write(TEXT)
